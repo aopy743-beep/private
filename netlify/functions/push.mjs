@@ -1,54 +1,85 @@
-/* إشعارات سريع: يحفظ رمز الجهاز ويبلّغ الخادم بالأحداث */
-(function () {
-  "use strict";
-  var SERVER = "https://saree-push.netlify.app/.netlify/functions/push";
-  var token = "", saved = "", duty = true, owner = function () { return ""; };
+// خادم إشعارات سريع
+const HEAD = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type", "content-type": "application/json" };
+const EVENTS = {
+  ride_new: ["pending", "alive", "🚖 طلب جديد", "افتح التطبيق لقبول الطلب"],
+  ride_accepted: ["accepted", "acceptedAt", "✅ قبل الكابتن طلبك", "الكابتن في الطريق إليك"],
+  ride_arrived: [null, "arrivedAt", "📍 وصل الكابتن", "الكابتن بانتظارك"],
+  ride_started: [null, "startedAt", "🛣️ بدأت رحلتك", "رحلة سعيدة"],
+  ride_completed: ["completed", "completedAt", "✅ اكتملت رحلتك", "قيّم الكابتن"],
+  ride_cancelled: ["cancelled", "cancelledAt", "❌ أُلغيت الرحلة", "ألغى الزبون الطلب"]
+};
+let cached = null;
 
-  function save() {
-    var id = owner(), key = id + token + duty;
-    if (!token || !/^(cap|c)_[0-9]{10,13}$/.test(id) || key === saved || !window.firebase || !firebase.apps.length) return;
-    saved = key;
-    firebase.firestore().collection("push_tokens").doc(id).set({ token: token, on: duty, ts: Date.now() })
-      .catch(function () { saved = ""; });
-  }
+const b64 = (d) => btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const enc = (o) => b64(new TextEncoder().encode(JSON.stringify(o)));
 
-  function send(event, id, after) {
-    if (!SERVER || !id) return Promise.resolve();
-    return fetch(SERVER, { method: "POST", keepalive: true, headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: event, id: id, after: after }) })
-      .then(function (r) { return r.json(); })
-      .then(function (j) { if (j.next) return send(event, id, j.next); })
-      .catch(function () {});
-  }
+async function accessToken(sa) {
+  const now = Math.floor(Date.now() / 1000);
+  if (cached && cached.exp > now + 60) return cached.token;
+  const body = enc({ alg: "RS256", typ: "JWT" }) + "." + enc({
+    iss: sa.client_email, aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600,
+    scope: "https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging"
+  });
+  const der = Uint8Array.from(atob(sa.private_key.replace(/-----[^-]+-----|\s/g, "")), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(body));
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: body + "." + b64(sig) })
+  });
+  const j = await res.json();
+  if (!j.access_token) throw new Error("auth");
+  cached = { token: j.access_token, exp: now + 3600 };
+  return cached.token;
+}
 
-  // تنبيها «وصل الكابتن» و«بدأت الرحلة» يُرسلان عند حفظ وقتهما في الرحلة
-  var hooked = false;
-  function hook() {
-    var D = window.firebase && firebase.firestore && firebase.firestore.DocumentReference;
-    if (hooked || !D) return;
-    hooked = true;
-    var update = D.prototype.update;
-    D.prototype.update = function (data) {
-      var ref = this;
-      return update.apply(ref, arguments).then(function (v) {
-        if (data && ref.parent.id === "rides") {
-          if (data.arrivedAt) send("ride_arrived", ref.id);
-          if (data.startedAt) send("ride_started", ref.id);
-        }
-        return v;
+const val = (f) => !f ? null : f.integerValue !== undefined ? Number(f.integerValue) : f.stringValue ?? f.booleanValue ?? f.doubleValue ?? null;
+const plain = (doc) => Object.fromEntries(Object.entries((doc && doc.fields) || {}).map(([k, v]) => [k, val(v)]));
+
+export default async (request) => {
+    if (request.method === "OPTIONS") return new Response(null, { headers: HEAD });
+    const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: HEAD });
+    if (request.method !== "POST") {
+      // فحص المفتاح دون كشفه
+      let key = false;
+      try { await accessToken(JSON.parse(process.env.SERVICE_ACCOUNT)); key = true; } catch (e) {}
+      return reply({ ok: true, key });
+    }
+    try {
+      const { event, id, after } = await request.json();
+      const ev = EVENTS[event];
+      if (!ev || !/^[A-Za-z0-9_-]{6,40}$/.test(id || "")) return reply({ error: "bad" }, 400);
+      const sa = JSON.parse(process.env.SERVICE_ACCOUNT);
+      const auth = { Authorization: "Bearer " + (await accessToken(sa)) };
+      const db = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents`;
+      const get = async (path) => { const r = await fetch(db + path, { headers: auth }); return r.ok ? r.json() : null; };
+      const send = (token) => fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
+        method: "POST", headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ message: { token, notification: { title: ev[2], body: ev[3] },
+          android: { priority: "high", notification: { sound: "default", tag: id + event } } } })
       });
-    };
-  }
 
-  function init(getOwner) {
-    hook();
-    owner = getOwner;
-    var P = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications;
-    if (!P) return; // المتصفح العادي: لا إشعارات أصلية
-    P.addListener("registration", function (t) { token = t.value; save(); });
-    P.requestPermissions().then(function (r) { if (r.receive === "granted") P.register(); });
-    setInterval(save, 5000);
-  }
+      // نتأكد من الرحلة نفسها: الحالة صحيحة والحدث حديث
+      const ride = plain(await get("/rides/" + id));
+      if ((ev[0] && ride.status !== ev[0]) || !ride[ev[1]] || Date.now() - ride[ev[1]] > 5 * 60000) return reply({ skipped: true });
 
-  window.SareePush = { init: init, send: send, duty: function (on) { duty = !!on; save(); } };
-})();
+      if (event === "ride_new") {
+        // 40 كابتن في كل طلب (حد الخطة المجانية)
+        const page = await get("/push_tokens?pageSize=40" + (after ? "&pageToken=" + encodeURIComponent(after) : ""));
+        const list = ((page && page.documents) || [])
+          .filter((d) => d.name.split("/").pop().startsWith("cap_"))
+          .map(plain).filter((t) => t.on && t.token);
+        await Promise.all(list.map((t) => send(t.token)));
+        return reply({ sent: list.length, next: (page && page.nextPageToken) || null });
+      }
+
+      const target = event === "ride_cancelled" ? ride.captainId : ride.customerCid;
+      if (!target) return reply({ skipped: true });
+      const t = plain(await get("/push_tokens/" + encodeURIComponent(target)));
+      if (!t.token) return reply({ sent: 0 });
+      await send(t.token);
+      return reply({ sent: 1 });
+    } catch (e) {
+      return reply({ error: "server" }, 500);
+    }
+};
