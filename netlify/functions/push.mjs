@@ -59,13 +59,15 @@ export default async (request) => {
         const results = [];
         for (const d of (await r.json()).documents || []) {
           const t = plain(d);
+          // مهلة 8 ثوانٍ لفتح التطبيق: ?test&wait
+          if (!results.length && new URL(request.url).searchParams.has("wait")) await new Promise((ok) => setTimeout(ok, 8000));
           const res = await fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
             method: "POST", headers: { ...auth, "content-type": "application/json" },
             body: JSON.stringify({ message: { token: t.token, notification: { title: "تجربة سريع", body: "الإشعارات تعمل" },
-              android: { priority: "high", notification: { sound: "default" } } } })
+              android: { priority: "high", notification: { sound: "default", channel_id: "saree" } } } })
           });
           const j = await res.json().catch(() => ({}));
-          results.push({ who: d.name.split("/").pop().startsWith("cap_") ? "captain" : "customer", on: t.on, status: res.status,
+          results.push({ who: d.name.split("/").pop().startsWith("cap_") ? "captain" : "customer", on: t.on, status: res.status, minutesAgo: t.ts ? Math.round((Date.now() - t.ts) / 60000) : null,
             error: j.error ? j.error.status + ": " + String(j.error.message).slice(0, 140) : "" });
         }
         return reply({ results });
@@ -90,7 +92,7 @@ export default async (request) => {
       const send = (token) => fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
         method: "POST", headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify({ message: { token, notification: { title: ev[2], body: ev[3] },
-          android: { priority: "high", notification: { sound: "default", tag: id + event } } } })
+          android: { priority: "high", notification: { sound: "default", tag: id + event, channel_id: "saree" } } } })
       });
 
       // نتأكد من الرحلة نفسها: الحالة صحيحة والحدث حديث
