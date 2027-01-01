@@ -49,30 +49,6 @@ const plain = (doc) => Object.fromEntries(Object.entries((doc && doc.fields) || 
 export default async (request) => {
     if (request.method === "OPTIONS") return new Response(null, { headers: HEAD });
     const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: HEAD });
-    // فحص مؤقت: ?test يرسل تنبيهاً تجريبياً ويعرض رد Google دون كشف الرموز
-    if (request.method === "GET" && new URL(request.url).searchParams.has("test")) {
-      try {
-        const sa = readAccount(process.env.SERVICE_ACCOUNT);
-        const auth = { Authorization: "Bearer " + (await accessToken(sa)) };
-        const r = await fetch(`https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents/push_tokens?pageSize=10`, { headers: auth });
-        if (!r.ok) return reply({ firestore: r.status });
-        const results = [];
-        for (const d of (await r.json()).documents || []) {
-          const t = plain(d);
-          // مهلة 8 ثوانٍ لفتح التطبيق: ?test&wait
-          if (!results.length && new URL(request.url).searchParams.has("wait")) await new Promise((ok) => setTimeout(ok, 8000));
-          const res = await fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
-            method: "POST", headers: { ...auth, "content-type": "application/json" },
-            body: JSON.stringify({ message: { token: t.token, notification: { title: "تجربة سريع", body: "الإشعارات تعمل" },
-              android: { priority: "high", notification: { sound: "default", channel_id: "saree" } } } })
-          });
-          const j = await res.json().catch(() => ({}));
-          results.push({ who: d.name.split("/").pop().startsWith("cap_") ? "captain" : "customer", on: t.on, status: res.status, minutesAgo: t.ts ? Math.round((Date.now() - t.ts) / 60000) : null,
-            error: j.error ? j.error.status + ": " + String(j.error.message).slice(0, 140) : "" });
-        }
-        return reply({ results });
-      } catch (e) { return reply({ error: "test failed" }, 500); }
-    }
     if (request.method !== "POST") {
       // فحص المفتاح دون كشفه
       let key = false;
