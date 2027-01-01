@@ -13,6 +13,16 @@ let cached = null;
 const b64 = (d) => btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const enc = (o) => b64(new TextEncoder().encode(JSON.stringify(o)));
 
+// يقرأ المفتاح حتى لو فقد الأقواس أو علامات التنصيص حول أسماء الحقول
+function readAccount(raw) {
+  const pick = (name) => {
+    const m = String(raw || "").match(new RegExp(name + '"?\\s*:\\s*"([^"]+)"'));
+    if (!m) throw new Error("missing " + name);
+    return m[1];
+  };
+  return { project_id: pick("project_id"), client_email: pick("client_email"), private_key: pick("private_key").replace(/\\n/g, "\n") };
+}
+
 async function accessToken(sa) {
   const now = Math.floor(Date.now() / 1000);
   if (cached && cached.exp > now + 60) return cached.token;
@@ -39,17 +49,41 @@ const plain = (doc) => Object.fromEntries(Object.entries((doc && doc.fields) || 
 export default async (request) => {
     if (request.method === "OPTIONS") return new Response(null, { headers: HEAD });
     const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: HEAD });
+    // فحص مؤقت: ?test يرسل تنبيهاً تجريبياً ويعرض رد Google دون كشف الرموز
+    if (request.method === "GET" && new URL(request.url).searchParams.has("test")) {
+      try {
+        const sa = readAccount(process.env.SERVICE_ACCOUNT);
+        const auth = { Authorization: "Bearer " + (await accessToken(sa)) };
+        const r = await fetch(`https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents/push_tokens?pageSize=10`, { headers: auth });
+        if (!r.ok) return reply({ firestore: r.status });
+        const results = [];
+        for (const d of (await r.json()).documents || []) {
+          const t = plain(d);
+          const res = await fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
+            method: "POST", headers: { ...auth, "content-type": "application/json" },
+            body: JSON.stringify({ message: { token: t.token, notification: { title: "تجربة سريع", body: "الإشعارات تعمل" },
+              android: { priority: "high", notification: { sound: "default" } } } })
+          });
+          const j = await res.json().catch(() => ({}));
+          results.push({ who: d.name.split("/").pop().startsWith("cap_") ? "captain" : "customer", on: t.on, status: res.status,
+            error: j.error ? j.error.status + ": " + String(j.error.message).slice(0, 140) : "" });
+        }
+        return reply({ results });
+      } catch (e) { return reply({ error: "test failed" }, 500); }
+    }
     if (request.method !== "POST") {
       // فحص المفتاح دون كشفه
       let key = false;
-      try { await accessToken(JSON.parse(process.env.SERVICE_ACCOUNT)); key = true; } catch (e) {}
-      return reply({ ok: true, key });
+      let why = "";
+      try { await accessToken(readAccount(process.env.SERVICE_ACCOUNT)); key = true; }
+      catch (e) { why = /^(missing \w+|auth)$/.test(e.message) ? e.message : "bad private_key"; }
+      return reply({ ok: true, key, why });
     }
     try {
       const { event, id, after } = await request.json();
       const ev = EVENTS[event];
       if (!ev || !/^[A-Za-z0-9_-]{6,40}$/.test(id || "")) return reply({ error: "bad" }, 400);
-      const sa = JSON.parse(process.env.SERVICE_ACCOUNT);
+      const sa = readAccount(process.env.SERVICE_ACCOUNT);
       const auth = { Authorization: "Bearer " + (await accessToken(sa)) };
       const db = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents`;
       const get = async (path) => { const r = await fetch(db + path, { headers: auth }); return r.ok ? r.json() : null; };
