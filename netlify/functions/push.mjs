@@ -46,6 +46,12 @@ async function accessToken(sa) {
 const val = (f) => !f ? null : f.integerValue !== undefined ? Number(f.integerValue) : f.stringValue ?? f.booleanValue ?? f.doubleValue ?? null;
 const plain = (doc) => Object.fromEntries(Object.entries((doc && doc.fields) || {}).map(([k, v]) => [k, val(v)]));
 
+function km(a, b, c, d) {
+  const r = (x) => x * Math.PI / 180;
+  const h = Math.sin(r(c - a) / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
 export default async (request) => {
     if (request.method === "OPTIONS") return new Response(null, { headers: HEAD });
     const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: HEAD });
@@ -76,10 +82,24 @@ export default async (request) => {
       if ((ev[0] && ride.status !== ev[0]) || !ride[ev[1]] || Date.now() - ride[ev[1]] > 5 * 60000) return reply({ skipped: true });
 
       if (event === "ride_new") {
-        // 40 كابتن في كل طلب (حد الخطة المجانية)
+        // القريبون فقط: مواقع الكباتن ثم رموزهم على دفعات
+        const places = {};
+        let next = "";
+        for (let i = 0; i < 5; i++) {
+          const p = await get("/captain_locations?pageSize=300" + (next ? "&pageToken=" + encodeURIComponent(next) : ""));
+          for (const d of (p && p.documents) || []) places[d.name.split("/").pop()] = plain(d);
+          next = p && p.nextPageToken;
+          if (!next) break;
+        }
+        const near = (cid) => {
+          const c = places[cid];
+          // من لا يُعرف موقعه يصله الطلب حتى لا يضيع
+          if (!c || c.lat == null || ride.pickupLat == null) return true;
+          return km(Number(c.lat), Number(c.lng), Number(ride.pickupLat), Number(ride.pickupLng)) <= (Number(c.radius) || 5) + 0.5;
+        };
         const page = await get("/push_tokens?pageSize=40" + (after ? "&pageToken=" + encodeURIComponent(after) : ""));
         const list = ((page && page.documents) || [])
-          .filter((d) => d.name.split("/").pop().startsWith("cap_"))
+          .filter((d) => { const cid = d.name.split("/").pop(); return cid.startsWith("cap_") && near(cid); })
           .map(plain).filter((t) => t.on && t.token);
         await Promise.all(list.map((t) => send(t.token)));
         return reply({ sent: list.length, next: (page && page.nextPageToken) || null });
